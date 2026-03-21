@@ -172,6 +172,24 @@ static char *auth_digest_string_quoted(const char *s)
   return curlx_dyn_ptr(&out);
 }
 
+/* Unescape backslash-quoted characters from a digest challenge value.
+ * Copies at most buflen characters into dst, then null-terminates.
+ * Returns the number of characters written (not counting the null). */
+static size_t auth_digest_unescape(const char *src, size_t srclen,
+                                   char *dst, size_t buflen)
+{
+  size_t i;
+  size_t outlen = 0;
+  for(i = 0; i < srclen && outlen < buflen; i++) {
+    if(src[i] == '\\' && i + 1 < srclen) {
+      i++; /* skip backslash, copy the escaped character */
+    }
+    dst[outlen++] = src[i];
+  }
+  dst[outlen] = '\0';
+  return outlen;
+}
+
 /* Retrieves the value for a corresponding key from the challenge string
  * returns TRUE if the key could be found, FALSE if it does not exists
  */
@@ -199,23 +217,15 @@ static bool auth_digest_get_key_value(const char *chlg, const char *key,
         return FALSE; /* weird */
 
       if(curlx_str_cmp(&name, key)) {
-        /* if this is our key, return the value */
+        /* if this is our key, return the unescaped value */
         size_t len = curlx_strlen(&data);
         const char *src = curlx_str(&data);
-        size_t i;
-        size_t outlen = 0;
 
-        if(len >= buflen)
+        if(len > buflen)
           /* does not fit */
           return FALSE;
 
-        for(i = 0; i < len; i++) {
-          if(src[i] == '\\' && i + 1 < len) {
-            i++; /* skip backslash */
-          }
-          buf[outlen++] = src[i];
-        }
-        buf[outlen] = 0;
+        auth_digest_unescape(src, len, buf, buflen);
         return TRUE;
       }
       if(curlx_str_single(&chlg, ','))
