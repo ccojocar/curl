@@ -1,0 +1,297 @@
+You are performing a security review of curl — a C library (libcurl) and command-line tool for
+transferring data with URLs. curl is one of the most widely deployed software components in
+existence, present on virtually every internet-connected device. Any vulnerability in curl's
+core library code has enormous blast radius. Focus your analysis on the library code in `lib/`
+and the command-line tool code in `src/`. Ignore test code (`tests/`), examples (`docs/examples/`),
+and build infrastructure.
+
+Apply the specific focus areas below in addition to your general security analysis.
+
+---
+
+## 1. Buffer Overflow in Protocol Parsers
+
+**Locations:** `lib/http.c`, `lib/http1.c`, `lib/http2.c`, `lib/ftp.c`, `lib/smtp.c`,
+`lib/imap.c`, `lib/pop3.c`, `lib/rtsp.c`, `lib/mqtt.c`, `lib/ldap.c`, `lib/smb.c`
+
+curl parses protocol responses from untrusted remote servers. All server-supplied data is
+attacker-controlled. Check that:
+- All reads from network buffers are bounds-checked against the actual received length.
+- Header line parsing does not assume a maximum line length without enforcing it.
+- Numeric fields parsed from server responses (Content-Length, chunk sizes, FTP response codes)
+  are validated against reasonable ranges before use in arithmetic or memory allocation.
+- Multi-line response parsing (FTP, SMTP, IMAP, POP3) correctly handles truncated responses,
+  missing terminators, and extremely long lines.
+- Chunked transfer encoding parsing (`lib/http_chunks.c`) validates chunk size values and
+  detects integer overflow when computing total sizes.
+
+---
+
+## 2. Integer Overflow in Size Calculations
+
+**Locations:** `lib/content_encoding.c`, `lib/transfer.c`, `lib/http_chunks.c`, `lib/dynbuf.c`,
+`lib/bufq.c`, `lib/mime.c`, `lib/formdata.c`
+
+curl handles content lengths, chunk sizes, and buffer sizes as `curl_off_t`, `size_t`, or `int`
+depending on context. Check that:
+- Multiplication of attacker-controlled sizes (e.g., `count * element_size`) is checked for
+  overflow before allocation.
+- Narrowing conversions from `curl_off_t` (64-bit) to `size_t` or `int` are validated, not
+  just truncated, particularly when the result is used as a buffer size or memcpy length.
+- Content-Length values from HTTP headers are validated before being used to allocate memory
+  or compute read limits.
+- Decompression output size (`lib/content_encoding.c`) is bounded — a small compressed payload
+  must not decompress into an unbounded allocation (zip bomb / decompression bomb).
+
+---
+
+## 3. Use-After-Free in Connection Reuse and Multi Interface
+
+**Locations:** `lib/conncache.c`, `lib/multi.c`, `lib/url.c`, `lib/cfilters.c`,
+`lib/cf-socket.c`, `lib/easy.c`
+
+curl's connection cache and multi interface manage complex object lifetimes:
+- Connections can outlive the easy handle that created them (connection pooling).
+- Multiple easy handles can share a connection pool via the share interface.
+- Connection filters form a chain where each filter holds pointers to the next.
+
+Check that:
+- Removing a connection from the cache invalidates all references to it.
+- Closing an easy handle while a transfer is in progress on the multi interface does not leave
+  dangling pointers in the multi's internal lists.
+- Connection filter chain teardown happens in the correct order — inner filters must not
+  reference outer filters that have already been freed.
+- The share interface correctly synchronizes access when connections are moved between handles.
+
+---
+
+## 4. TLS Certificate Verification Bypass
+
+**Locations:** `lib/vtls/openssl.c`, `lib/vtls/gtls.c`, `lib/vtls/wolfssl.c`,
+`lib/vtls/mbedtls.c`, `lib/vtls/rustls.c`, `lib/vtls/schannel.c`, `lib/vtls/vtls.c`,
+`lib/vtls/hostcheck.c`
+
+Each TLS backend implements certificate verification independently. Check that:
+- Hostname verification correctly handles wildcards (only in the leftmost label, never in
+  public suffixes).
+- Null bytes in certificate CN or SAN fields do not truncate the hostname comparison
+  (classic null-prefix attack).
+- Certificate chain validation errors are propagated correctly — a backend that returns
+  "success" with an incomplete chain is a critical bug.
+- When `CURLOPT_SSL_VERIFYPEER` is enabled (the default), there is no code path that
+  accidentally skips verification (e.g., an early return before the check, or a fallthrough
+  in error handling).
+- `CURLOPT_PINNEDPUBLICKEY` validation cannot be bypassed by server-initiated renegotiation.
+- Session resumption does not bypass hostname or certificate verification.
+
+---
+
+## 5. HTTP Header Injection and Request Smuggling
+
+**Locations:** `lib/http.c`, `lib/http1.c`, `lib/http_proxy.c`, `lib/transfer.c`,
+`lib/url.c`, `lib/urlapi.c`
+
+Check that:
+- User-supplied header values (via `CURLOPT_HTTPHEADER`) are validated to not contain CRLF
+  sequences that could inject additional headers.
+- The `Host` header cannot be manipulated to inject additional headers via CRLF.
+- When curl sends requests through HTTP proxies, the CONNECT request and subsequent tunneled
+  request are properly delimited — a malicious server name cannot inject headers into the
+  CONNECT request.
+- HTTP/1.1 content-length and transfer-encoding handling follows RFC 9112 strictly to prevent
+  request smuggling between curl and intermediate proxies.
+- Redirect URLs are sanitized before being used to construct the next request — a redirect
+  to a URL containing CRLF in the path does not inject headers.
+
+---
+
+## 6. URL Parsing Inconsistencies Leading to SSRF
+
+**Locations:** `lib/urlapi.c`, `lib/url.c`, `lib/noproxy.c`
+
+curl's URL parser must produce consistent results used for:
+- Connection destination (which host/port to connect to).
+- TLS hostname verification (which name to check the certificate against).
+- Cookie domain matching.
+- Proxy bypass (noproxy) evaluation.
+
+Check that:
+- The host extracted for connection, for TLS verification, and for cookie matching is always
+  the same host — a parsing inconsistency between these could allow SSRF.
+- Percent-encoded characters in the hostname are handled consistently.
+- IPv6 addresses in brackets are correctly parsed and do not allow injection of additional
+  URL components.
+- `noproxy` matching (`lib/noproxy.c`) uses the same hostname normalization as connection
+  establishment — an attacker should not be able to craft a hostname that bypasses noproxy
+  but resolves to a protected host.
+- Internationalized domain names (IDN) are normalized before comparison.
+
+---
+
+## 7. Cookie Security
+
+**Locations:** `lib/cookie.c`, `lib/http.c`
+
+curl's cookie engine processes cookies from untrusted servers:
+- Public Suffix List (PSL) checking prevents a server from setting cookies for a TLD.
+- Cookie domain and path matching determines which cookies are sent to which servers.
+
+Check that:
+- A malicious server cannot set cookies that will be sent to a different domain by exploiting
+  domain-matching edge cases (trailing dots, leading dots, IP addresses).
+- Cookie name/value parsing handles embedded control characters (NUL, CRLF, semicolons)
+  without corrupting the cookie jar or injecting into subsequent HTTP requests.
+- Maximum cookie count and size limits are enforced to prevent memory exhaustion.
+- Secure-flagged cookies are never sent over non-TLS connections.
+- HttpOnly cookies are handled correctly in the context of cookie jar file I/O.
+
+---
+
+## 8. Authentication Credential Leakage
+
+**Locations:** `lib/vauth/digest.c`, `lib/vauth/ntlm.c`, `lib/vauth/krb5_gssapi.c`,
+`lib/http.c`, `lib/url.c`, `lib/transfer.c`
+
+Check that:
+- Credentials are not included in redirect requests to different origins — when curl follows
+  a redirect from `https://a.com` to `https://b.com`, authentication headers from a.com must
+  not be sent to b.com.
+- Proxy authentication credentials are not sent to the destination server and vice versa.
+- Failed authentication does not leak password material in error messages, verbose output,
+  or debug callbacks in ways the application does not expect.
+- NTLM and Negotiate authentication tokens do not leak information about the user's credential
+  beyond what the protocol requires.
+- `Curl_auth_cleanup_*` functions properly zero sensitive data before freeing.
+
+---
+
+## 9. Redirect Handling Security
+
+**Locations:** `lib/transfer.c`, `lib/url.c`, `lib/http.c`
+
+curl follows HTTP redirects (3xx responses). Check that:
+- `CURLOPT_MAXREDIRS` is enforced and cannot be bypassed by redirect loops.
+- Protocol downgrade on redirect (HTTPS to HTTP) is controlled by `CURLOPT_REDIR_PROTOCOLS_STR`
+  and the default disallows dangerous protocol switches.
+- Redirect to `file://` is blocked by default and cannot be enabled accidentally.
+- POST-to-GET conversion on 301/302 follows the configured behavior and does not leak the
+  POST body to the redirected URL when it should not.
+- Redirect to a different port does not bypass authentication scope checks.
+
+---
+
+## 10. Proxy Protocol Confusion
+
+**Locations:** `lib/http_proxy.c`, `lib/cf-h1-proxy.c`, `lib/cf-h2-proxy.c`, `lib/socks.c`,
+`lib/noproxy.c`
+
+Check that:
+- SOCKS proxy authentication credentials are not leaked if the SOCKS handshake fails.
+- HTTP CONNECT tunnel establishment properly validates the proxy's response — a malicious
+  proxy cannot inject data into the tunnel before the CONNECT is confirmed.
+- When using an HTTPS proxy (proxy over TLS), the proxy's certificate is verified separately
+  from the destination server's certificate.
+- Connection reuse through a proxy does not allow a connection authenticated to one destination
+  to be reused for a different destination.
+
+---
+
+## 11. SSH Host Key and Authentication
+
+**Locations:** `lib/vssh/libssh2.c`, `lib/vssh/libssh.c`
+
+Check that:
+- Known-host verification is enforced by default and cannot be accidentally skipped.
+- Private key file paths are validated — a path containing shell metacharacters should not
+  cause command injection in any backend.
+- Agent-based authentication does not leak key material.
+- SFTP path traversal: server-supplied filenames in directory listings cannot escape the
+  requested directory via `../` sequences when used by the application.
+
+---
+
+## 12. HSTS Bypass
+
+**Locations:** `lib/hsts.c`, `lib/url.c`
+
+HTTP Strict Transport Security upgrades HTTP to HTTPS for known hosts. Check that:
+- An active network attacker cannot inject a forged HSTS header to prevent future connections
+  (HSTS cache poisoning) if the initial connection is over plain HTTP (before the first TLS
+  connection).
+- The HSTS cache file is not writable by unprivileged users — a malicious cache file could
+  downgrade connections by removing entries.
+- HSTS matching handles subdomains correctly per RFC 6797 (includeSubDomains).
+- Port numbers are handled correctly — HSTS for port 443 must not affect port 8443 and vice
+  versa unless the spec requires it.
+
+---
+
+## 13. Denial of Service via Resource Exhaustion
+
+**Locations:** `lib/content_encoding.c`, `lib/http_chunks.c`, `lib/multi.c`, `lib/dynbuf.c`,
+`lib/mime.c`
+
+Check that:
+- Decompression (gzip, deflate, brotli, zstd) has output size limits to prevent zip bombs.
+  A 100-byte compressed payload that decompresses to gigabytes must be detected and rejected.
+- Chunked transfer encoding with an extremely large number of tiny chunks does not cause
+  unbounded memory or CPU usage.
+- The multi interface does not allow unbounded growth of internal lists when many easy handles
+  are added.
+- Dynamic buffer (`lib/dynbuf.c`) has a maximum size limit that is always enforced.
+- MIME part parsing (`lib/mime.c`) limits nesting depth and total size.
+
+---
+
+## 14. Race Conditions in Multi-Threaded Usage
+
+**Locations:** `lib/share.c`, `lib/conncache.c`, `lib/multi.c`, `lib/hostip.c`
+
+curl documents specific thread-safety guarantees. Check that:
+- The share interface (`lib/share.c`) properly locks all shared data types (DNS cache,
+  cookies, SSL sessions, connections, HSTS, PSL).
+- Lock/unlock calls are balanced — a missing unlock on an error path causes deadlock.
+- The DNS cache (`lib/hostip.c`) correctly handles concurrent resolution and cache eviction.
+- There are no TOCTOU (time-of-check-time-of-use) races in file operations.
+
+---
+
+## 15. WebSocket Security
+
+**Locations:** `lib/ws.c`, `lib/ws.h`
+
+Check that:
+- WebSocket frame parsing validates frame lengths against received data.
+- Masking is applied correctly per RFC 6455 for client-to-server frames.
+- Control frames (ping, pong, close) embedded within fragmented data frames are handled
+  correctly and cannot cause state confusion.
+- Extremely large WebSocket frames do not cause integer overflow in length calculations.
+
+---
+
+## 16. Sensitive Data in Error Messages and Verbose Output
+
+**Locations:** `lib/sendf.c`, `lib/strerror.c`, `lib/url.c`, `src/tool_cb_dbg.c`
+
+Check that:
+- URL credentials are stripped before being included in error messages.
+- Proxy credentials are not logged even in verbose mode.
+- TLS handshake errors do not include private key material or session secrets (beyond
+  what CURLOPT_SSL_CTX_FUNCTION and SSLKEYLOGFILE intentionally expose).
+- The `CURLOPT_VERBOSE` and `CURLOPT_DEBUGFUNCTION` output does not include credentials
+  in request headers — or if it does, it clearly documents this to the application.
+
+---
+
+## 17. FTP-Specific Vulnerabilities
+
+**Locations:** `lib/ftp.c`, `lib/ftplistparser.c`
+
+Check that:
+- FTP server responses cannot inject commands via CRLF in filenames or paths.
+- Active mode FTP PORT command does not allow the server to direct curl to connect to
+  an arbitrary host:port (bounce attack).
+- Directory listing parser (`lib/ftplistparser.c`) handles malformed entries without
+  buffer overflows or infinite loops.
+- PASV/EPSV response parsing validates the returned IP address and port — a malicious
+  server should not redirect the data connection to an arbitrary endpoint.
