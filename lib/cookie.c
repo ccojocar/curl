@@ -235,7 +235,7 @@ static char *sanitize_cookie_path(const char *cookie_path, size_t len)
   }
 
   /* RFC6265 5.2.4 The Path Attribute */
-  if(!len || (cookie_path[0] != '/'))
+  if(!len)
     /* Let cookie-path be the default-path. */
     return curlx_strdup("/");
 
@@ -243,6 +243,19 @@ static char *sanitize_cookie_path(const char *cookie_path, size_t len)
   /* convert /hoge/ to /hoge */
   if(len > 1 && cookie_path[len - 1] == '/')
     len--;
+
+  if(cookie_path[0] != '/') {
+    /* Ensure cookie path always starts with a slash per RFC6265 */
+    char *new_path;
+    size_t nlen = len + 1; /* account for the prepended slash */
+    new_path = curlx_malloc(nlen);
+    if(!new_path)
+      return NULL;
+    new_path[0] = '/';
+    memcpy(&new_path[1], cookie_path, len);
+    new_path[nlen] = '\0';
+    return new_path;
+  }
 
   return curlx_memdup0(cookie_path, len);
 }
